@@ -75,14 +75,15 @@ fn allocate<T>(len: usize, field: &str) -> Result<Vec<T>> {
     Ok(values)
 }
 
-/// Buffered reader that tracks bytes consumed independently of read-ahead.
-struct Reader {
-    inner: BufReader<File>,
+/// Reader that tracks bytes consumed independently of read-ahead. It also holds the number of
+/// bytes the index occupies (`len`) and checks every length read from the input against it.
+struct Reader<R = BufReader<File>> {
+    inner: R,
     pos: u64,
     len: u64,
 }
 
-impl Read for Reader {
+impl<R: Read> Read for Reader<R> {
     fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
         let n = self.inner.read(buf)?;
         self.pos += n as u64;
@@ -94,11 +95,17 @@ impl Reader {
     fn open(path: &str) -> Result<Self> {
         let file = File::open(path)?;
         let len = file.metadata()?.len();
-        Ok(Self {
-            inner: BufReader::with_capacity(READ_BUFFER_BYTES, file),
-            pos: 0,
+        Ok(Reader::new(
+            BufReader::with_capacity(READ_BUFFER_BYTES, file),
             len,
-        })
+        ))
+    }
+}
+
+impl<R: Read> Reader<R> {
+    /// Creates a reader for an index of `len` bytes, read from `inner`.
+    fn new(inner: R, len: u64) -> Self {
+        Self { inner, pos: 0, len }
     }
 
     fn remaining(&self) -> u64 {
@@ -235,8 +242,8 @@ impl Reader {
     }
 }
 
-fn read_f32_dataset(
-    reader: &mut Reader,
+fn read_f32_dataset<R: Read>(
+    reader: &mut Reader<R>,
     field: &str,
 ) -> Result<PlainDenseDataset<f32, SquaredEuclideanDistance>> {
     let n_vecs = reader.usize(&format!("{field}.n_vecs"))?;
@@ -319,6 +326,16 @@ fn validate_encoded_documents(
 
 pub(crate) fn save_index<const M: usize>(index: &Tachiom<M>, filename: &str) -> Result<()> {
     let mut writer = BufWriter::new(File::create(filename)?);
+    write_index(index, &mut writer)?;
+    writer.flush()?;
+    Ok(())
+}
+
+/// Writes `index` to `writer` in the file format of [`save_index`].
+pub(crate) fn write_index<const M: usize, W: Write>(
+    index: &Tachiom<M>,
+    mut writer: W,
+) -> Result<()> {
     let config = config();
     let data = index.residuals.values();
     // Keep the field order used by the derived serializer. The residual data is
@@ -345,19 +362,36 @@ pub(crate) fn save_index<const M: usize>(index: &Tachiom<M>, filename: &str) -> 
         &mut writer,
         config,
     )?;
-    writer.flush()?;
     Ok(())
 }
 
 pub(crate) fn load_index<const M: usize>(path: &str) -> Result<Tachiom<M>> {
+    read_index(&mut Reader::open(path)?)
+}
+
+/// Reads an index of `len` bytes, written by [`write_index`], from `reader`. It leaves `reader`
+/// right after the last byte of the index.
+pub(crate) fn read_index_from<const M: usize, R: Read>(reader: R, len: u64) -> Result<Tachiom<M>> {
+    let mut reader = Reader::new(reader, len);
+    let index = read_index(&mut reader)?;
+    // The bytes after the index belong to other data, and stopping short of `len` would
+    // misalign them.
+    if reader.remaining() != 0 {
+        return corrupt(format!(
+            "the index ends at byte {}, before the end of the {len} bytes given",
+            reader.pos
+        ));
+    }
+    Ok(index)
+}
+
+fn read_index<const M: usize, R: Read>(reader: &mut Reader<R>) -> Result<Tachiom<M>> {
     if M == 0 || !M.is_multiple_of(4) {
         return corrupt(format!(
             "Tachiom M must be nonzero and divisible by 4, got {M}"
         ));
     }
-    let mut reader = Reader::open(path)?;
-
-    let centroids: HNSWCentroids = bincode::serde::decode_from_std_read(&mut reader, config())?;
+    let centroids: HNSWCentroids = bincode::serde::decode_from_std_read(&mut *reader, config())?;
     let n_centroids = centroids.n_elements();
     let levels = centroids.nodes_per_level();
     if n_centroids == 0 || levels.last() != Some(&n_centroids) {
@@ -400,7 +434,7 @@ pub(crate) fn load_index<const M: usize>(path: &str) -> Result<Tachiom<M>> {
 
     let token_dim = reader.usize("residuals.encoder.token_dim")?;
     let dsub = reader.usize("residuals.encoder.dsub")?;
-    let coarse_centroids = read_f32_dataset(&mut reader, "residuals.encoder.coarse_centroids")?;
+    let coarse_centroids = read_f32_dataset(reader, "residuals.encoder.coarse_centroids")?;
     let n_coarse = coarse_centroids.len();
     // dsub is serialized separately but derived from token_dim and M.
     if token_dim == 0
@@ -429,7 +463,7 @@ pub(crate) fn load_index<const M: usize>(path: &str) -> Result<Tachiom<M>> {
     let mut codebooks = allocate(M, "residuals.encoder.pq_centroids")?;
     for i in 0..M {
         let field = format!("residuals.encoder.pq_centroids[{i}]");
-        let codebook = read_f32_dataset(&mut reader, &field)?;
+        let codebook = read_f32_dataset(reader, &field)?;
         if codebook.len() != KSUB || codebook.output_dim() != dsub {
             return corrupt(format!(
                 "{field}: {} x {}, expected {KSUB} x dsub {dsub}",
@@ -612,6 +646,45 @@ mod tests {
 
                 std::fs::remove_file(&path).unwrap();
             }
+        }
+    }
+
+    /// `write_to` and `read_from` embed an index in a larger stream. The bytes written are those
+    /// of `save_index`, reading stops at the end of the index, and a wrong length is an error.
+    #[test]
+    fn stream_round_trip_embeds_the_index() {
+        let index = build_fixture(true, true);
+        let mut stream = Vec::new();
+        index.write_to(&mut stream).unwrap();
+        let len = stream.len() as u64;
+        assert_eq!(
+            stream,
+            bincode::serde::encode_to_vec(&index, config()).unwrap()
+        );
+        stream.extend_from_slice(b"next payload");
+
+        let mut cursor = std::io::Cursor::new(&stream);
+        let loaded = Tachiom::<M>::read_from(&mut cursor, len).unwrap();
+        assert_eq!(
+            cursor.position(),
+            len,
+            "reading must stop at the index's end"
+        );
+        let mut rest = Vec::new();
+        cursor.read_to_end(&mut rest).unwrap();
+        assert_eq!(rest, b"next payload");
+
+        let mut rng = StdRng::seed_from_u64(11);
+        let qs = queries(&mut rng, 5);
+        assert_eq!(search_all(&loaded, &qs), search_all(&index, &qs));
+
+        // A length past the end of the index would leave the stream misaligned. A length one
+        // byte short cannot hold the index.
+        for wrong in [len + 1, len - 1] {
+            assert!(matches!(
+                Tachiom::<M>::read_from(std::io::Cursor::new(&stream), wrong),
+                Err(IndexIoError::Decode(_) | IndexIoError::Io(_))
+            ));
         }
     }
 

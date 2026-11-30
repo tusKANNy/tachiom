@@ -10,4 +10,4 @@ pub mod tachiom;
 pub mod timing;
 
 #[cfg(feature = "python")]
-mod python;
+pub mod python;

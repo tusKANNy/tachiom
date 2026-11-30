@@ -7,8 +7,36 @@ RUSTFLAGS="-C target-cpu=native" maturin develop --release
 ```
 
 ```python
-import tachiom  # exposes: tachiom.Tachiom, tachiom.Tac, tachiom.KMeans
+import tachiom  # exposes: tachiom.build, tachiom.load, tachiom.Tachiom, tachiom.Tac, tachiom.KMeans
 ```
+
+## Quick start: `tachiom.build`
+
+`tachiom.build` builds an index from in-memory data or from a directory of `.npy` files.
+`Index.search` takes one query or a batch and returns NumPy arrays. kANNolo and Seismic follow the
+same conventions, also when used through the `tuskanny` package.
+
+```python
+import tachiom
+
+# In memory: a list of (n_tokens, dim) arrays, or (tokens (N, dim), lengths).
+index = tachiom.build(documents, token_ids)          # token_ids: optional, enables TAC
+# From a directory with vectors.npy, doclens.npy and, optionally, token_ids.npy (see below).
+index = tachiom.build("collection/")
+# With a clustering computed elsewhere (tachiom.Tac, tachiom.KMeans, a GPU k-means, ...):
+index = tachiom.build(documents, centroids=centroids, assignments=assignments)
+
+distances, ids = index.search(queries, k=10, k_centroids=20, k_docs_to_score=500)
+# One query: a (n_tokens, dim) array -> arrays of shape (k,).
+# A batch -> arrays of shape (n_queries, k). ids are document positions, padded with -1.
+
+index.save("my.index")
+index = tachiom.load("my.index")
+```
+
+`clustering` defaults to `"tac"` when token ids are given and to `"global"` otherwise. The other
+build parameters are those of `Tachiom.build` below. `index.native` is the `Tachiom` object that
+the index wraps.
 
 ---
 

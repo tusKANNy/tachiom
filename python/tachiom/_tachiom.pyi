@@ -1,4 +1,4 @@
-"""Type stubs for the tachiom Python bindings.
+"""Type stubs for `tachiom._tachiom`, the native module that the package `tachiom` wraps.
 
 Tachiom is an IVF-PQ index for late-interaction multivector retrieval
 (ColBERT-style: documents are sequences of token vectors, scored against

@@ -1,2 +1,6 @@
 /target
 /venv
+
+# Python bindings: the native module maturin develop builds, and bytecode caches
+python/*/*.so
+__pycache__/

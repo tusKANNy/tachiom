@@ -4,10 +4,10 @@ build-backend = "maturin"
 
 [project]
 name            = "tachiom"
-version         = "0.7.0"
+version         = "0.8.0"
 description     = "State-of-the-art index for late-interaction multivector retrieval"
 readme          = "README.md"
-requires-python = ">=3.9"
+requires-python = ">=3.10"
 license         = { text = "MIT" }
 authors         = [
     { name = "Cosimo Rulli" },
@@ -35,5 +35,7 @@ scripts = [
 ]
 
 [tool.maturin]
-module-name = "tachiom"
-features    = ["python"]
+# The pure-Python package `tachiom` (python/tachiom) wraps the native module `tachiom._tachiom`.
+module-name   = "tachiom._tachiom"
+python-source = "python"
+features      = ["python"]

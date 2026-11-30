@@ -1,0 +1,62 @@
+name: Tests
+
+on:
+  push:
+    branches: [ main ]
+  pull_request:
+    branches: [ main ]
+
+# The toolchain comes from rust-toolchain.toml: rustup installs the pinned nightly on first use.
+# test-linux.yml and test-macos.yml check that the wheels build for every Python version.
+jobs:
+  rust:
+    name: Rust tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Rust tests
+        run: cargo test --release
+
+      - name: Build the command-line tools
+        run: cargo build --release --features cli
+
+  python:
+    name: Python tests (${{ matrix.os }}, Python ${{ matrix.python-version }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The oldest and newest supported Python versions on Linux x86_64, and the newest on Linux
+          # ARM64 and Apple silicon.
+          - { os: ubuntu-latest, python-version: "3.10" }
+          - { os: ubuntu-latest, python-version: "3.14" }
+          - { os: ubuntu-24.04-arm, python-version: "3.14" }
+          - { os: macos-latest, python-version: "3.14" }
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Install Rust
+        uses: dtolnay/rust-toolchain@nightly
+
+      - name: Build and install tachiom
+        run: |
+          python -m venv .venv
+          source .venv/bin/activate
+          pip install maturin numpy pytest
+          maturin develop --release
+
+      - name: Python tests
+        run: |
+          source .venv/bin/activate
+          python -c "import tachiom; print(tachiom.build, tachiom.Tachiom)"
+          pytest -v python/tests

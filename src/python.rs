@@ -29,7 +29,8 @@ use std::io::{BufReader, Read};
 
 /// PQ subspace count.  Hard-coded to match the rest of the codebase; the public
 /// `pq_subspaces` kwarg is validated against this value (warns if different).
-const M_FIXED: usize = 32;
+/// The Python bindings build indexes of type `Tachiom<M_FIXED>`.
+pub const M_FIXED: usize = 32;
 
 /// Number of centroids per PQ subspace (vectorium's `KSUB`, fixed at 256 = 2^8).
 /// K-means cannot cluster fewer than this many training points into this many
@@ -343,8 +344,11 @@ fn resolve_clustering(
 // Module
 // ============================================================================
 
+/// Public so that a package bundling several libraries (tuskanny) can add tachiom's classes to a
+/// submodule of its own module.
 #[pymodule]
-fn tachiom(m: &Bound<'_, PyModule>) -> PyResult<()> {
+#[pyo3(name = "_tachiom")]
+pub fn tachiom(m: &Bound<'_, PyModule>) -> PyResult<()> {
     m.add_class::<PyTachiom>()?;
     m.add_class::<PyTac>()?;
     m.add_class::<PyKMeans>()?;
@@ -356,9 +360,19 @@ fn tachiom(m: &Bound<'_, PyModule>) -> PyResult<()> {
 // PyTachiom class
 // ============================================================================
 
-#[pyclass(name = "Tachiom", module = "tachiom", unsendable)]
+#[pyclass(name = "Tachiom", module = "tachiom._tachiom")]
 pub struct PyTachiom {
-    inner: Tachiom<M_FIXED>,
+    /// Shared through an `Arc`, so that tuskanny can compose the index with kANNolo rescoring
+    /// stages without copying it. Sharing is always safe because no method of the class changes
+    /// the index.
+    inner: std::sync::Arc<Tachiom<M_FIXED>>,
+}
+
+impl PyTachiom {
+    /// A shared handle to the index (see the `inner` field).
+    pub fn shared_index(&self) -> std::sync::Arc<Tachiom<M_FIXED>> {
+        std::sync::Arc::clone(&self.inner)
+    }
 }
 
 impl PyTachiom {
@@ -417,7 +431,7 @@ impl PyTachiom {
             ..Default::default() // clustering: unused (already run externally)
         };
 
-        let inner = py.allow_threads(|| {
+        let inner = py.detach(|| {
             Tachiom::<M_FIXED>::build_index_from_centroids(
                 centroids_f32,
                 n_centroids,
@@ -426,7 +440,9 @@ impl PyTachiom {
                 &params,
             )
         });
-        Ok(PyTachiom { inner })
+        Ok(PyTachiom {
+            inner: std::sync::Arc::new(inner),
+        })
     }
 }
 
@@ -547,8 +563,10 @@ impl PyTachiom {
             center_dataset,
         };
 
-        let inner = py.allow_threads(|| Tachiom::<M_FIXED>::build_index(dataset, &params));
-        Ok(PyTachiom { inner })
+        let inner = py.detach(|| Tachiom::<M_FIXED>::build_index(dataset, &params));
+        Ok(PyTachiom {
+            inner: std::sync::Arc::new(inner),
+        })
     }
 
     /// Build a Tachiom index from in-memory numpy arrays (full pipeline: TAC → PQ → HNSW).
@@ -675,8 +693,10 @@ impl PyTachiom {
             center_dataset,
         };
 
-        let inner = py.allow_threads(|| Tachiom::<M_FIXED>::build_index(dataset, &params));
-        Ok(PyTachiom { inner })
+        let inner = py.detach(|| Tachiom::<M_FIXED>::build_index(dataset, &params));
+        Ok(PyTachiom {
+            inner: std::sync::Arc::new(inner),
+        })
     }
 
     /// Build a Tachiom index from externally computed coarse centroids and assignments
@@ -819,9 +839,11 @@ impl PyTachiom {
     fn load(_cls: &Bound<'_, PyType>, py: Python<'_>, path: &str) -> PyResult<Self> {
         let path_owned = path.to_owned();
         let inner = py
-            .allow_threads(|| Tachiom::<M_FIXED>::load_index(&path_owned))
+            .detach(|| Tachiom::<M_FIXED>::load_index(&path_owned))
             .map_err(|e| PyIOError::new_err(format!("Failed to load index: {e:?}")))?;
-        Ok(PyTachiom { inner })
+        Ok(PyTachiom {
+            inner: std::sync::Arc::new(inner),
+        })
     }
 
     // ── Persistence ──────────────────────────────────────────────────────────
@@ -829,7 +851,7 @@ impl PyTachiom {
     /// Save the index to disk (bincode-flavoured serialization).
     fn save(&self, py: Python<'_>, path: &str) -> PyResult<()> {
         let path_owned = path.to_owned();
-        py.allow_threads(|| self.inner.save_index(&path_owned))
+        py.detach(|| self.inner.save_index(&path_owned))
             .map_err(|e| PyIOError::new_err(format!("Failed to save index: {e:?}")))?;
         Ok(())
     }
@@ -868,7 +890,7 @@ impl PyTachiom {
         let q_slice = require_contiguous_2d(&query, dim, "query")?;
         let q_view = DenseMultiVectorView::new(q_slice, dim);
 
-        let result: Vec<(f32, u32)> = py.allow_threads(|| {
+        let result: Vec<(f32, u32)> = py.detach(|| {
             self.inner.search(
                 q_view,
                 k,
@@ -1012,7 +1034,7 @@ impl PyTachiom {
             }
         };
 
-        let results: Vec<Vec<(f32, u32)>> = py.allow_threads(|| {
+        let results: Vec<Vec<(f32, u32)>> = py.detach(|| {
             self.inner.batch_search(
                 &views,
                 k,
@@ -1066,6 +1088,13 @@ impl PyTachiom {
     #[getter]
     fn n_centroids(&self) -> usize {
         self.inner.centroids.n_elements()
+    }
+
+    /// Bytes held by the index: centroid graph, inverted lists, offsets and encoded documents.
+    #[getter]
+    fn _space_usage_bytes(&self) -> usize {
+        let (centroids, lists, offsets, residuals) = self.inner.space_usage_components();
+        centroids + lists + offsets + residuals
     }
 
     /// Print a per-component size breakdown of the index.
@@ -1125,8 +1154,9 @@ impl PyTachiom {
         let decoded = self.inner.residuals.encoder().decode_vector(encoded);
         let n_tokens = decoded.num_vecs();
         let dim = decoded.dim();
-        let mut array = ndarray::Array2::from_shape_vec((n_tokens, dim), decoded.values().to_vec())
-            .map_err(|e| PyValueError::new_err(e.to_string()))?;
+        let mut array =
+            numpy::ndarray::Array2::from_shape_vec((n_tokens, dim), decoded.values().to_vec())
+                .map_err(|e| PyValueError::new_err(e.to_string()))?;
         if let Some(mean) = &self.inner.dataset_mean {
             for mut row in array.rows_mut() {
                 for (v, &m) in row.iter_mut().zip(mean.iter()) {
@@ -1151,7 +1181,7 @@ impl PyTachiom {
 // PyTac class
 // ============================================================================
 
-#[pyclass(name = "Tac", module = "tachiom", unsendable)]
+#[pyclass(name = "Tac", module = "tachiom._tachiom", unsendable)]
 pub struct PyTac {
     budget: Option<usize>,
     epochs: Option<f64>,
@@ -1237,7 +1267,7 @@ impl PyTac {
         }
         let tac = tac_builder.build();
 
-        let result = py.allow_threads(|| tac.train(&flat_f16, dim, &token_ids, budget));
+        let result = py.detach(|| tac.train(&flat_f16, dim, &token_ids, budget));
         self.result = Some(result);
         Ok(())
     }
@@ -1249,7 +1279,7 @@ impl PyTac {
     fn centroids<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArray2<f32>>> {
         let r = self.require_trained()?;
         let f32_vec: Vec<f32> = r.centroids.iter().map(|x| x.to_f32()).collect();
-        let arr = ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), f32_vec)
+        let arr = numpy::ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), f32_vec)
             .map_err(|e| PyRuntimeError::new_err(format!("centroids reshape: {e}")))?;
         Ok(arr.into_pyarray(py).unbind())
     }
@@ -1258,8 +1288,9 @@ impl PyTac {
     #[getter]
     fn centroids_f16<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArray2<f16>>> {
         let r = self.require_trained()?;
-        let arr = ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), r.centroids.clone())
-            .map_err(|e| PyRuntimeError::new_err(format!("centroids_f16 reshape: {e}")))?;
+        let arr =
+            numpy::ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), r.centroids.clone())
+                .map_err(|e| PyRuntimeError::new_err(format!("centroids_f16 reshape: {e}")))?;
         Ok(arr.into_pyarray(py).unbind())
     }
 
@@ -1299,7 +1330,7 @@ impl PyTac {
 
 /// Standalone global k-means: the clustering step of `clustering="global"`, whose
 /// output can be inspected or fed to `Tachiom.build_from_centroids`.
-#[pyclass(name = "KMeans", module = "tachiom", unsendable)]
+#[pyclass(name = "KMeans", module = "tachiom._tachiom", unsendable)]
 pub struct PyKMeans {
     n_centroids: Option<usize>,
     params: KMeansParams,
@@ -1376,7 +1407,7 @@ impl PyKMeans {
             )));
         }
         let params = &self.params;
-        self.result = Some(py.allow_threads(|| train_kmeans(&flat_f16, dim, k, params)));
+        self.result = Some(py.detach(|| train_kmeans(&flat_f16, dim, k, params)));
         Ok(())
     }
 
@@ -1385,7 +1416,7 @@ impl PyKMeans {
     fn centroids<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArray2<f32>>> {
         let r = self.require_trained()?;
         let f32_vec: Vec<f32> = r.centroids.iter().map(|x| x.to_f32()).collect();
-        let arr = ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), f32_vec)
+        let arr = numpy::ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), f32_vec)
             .map_err(|e| PyRuntimeError::new_err(format!("centroids reshape: {e}")))?;
         Ok(arr.into_pyarray(py).unbind())
     }
@@ -1394,8 +1425,9 @@ impl PyKMeans {
     #[getter]
     fn centroids_f16<'py>(&self, py: Python<'py>) -> PyResult<Py<PyArray2<f16>>> {
         let r = self.require_trained()?;
-        let arr = ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), r.centroids.clone())
-            .map_err(|e| PyRuntimeError::new_err(format!("centroids_f16 reshape: {e}")))?;
+        let arr =
+            numpy::ndarray::Array2::from_shape_vec((r.n_centroids, r.dim), r.centroids.clone())
+                .map_err(|e| PyRuntimeError::new_err(format!("centroids_f16 reshape: {e}")))?;
         Ok(arr.into_pyarray(py).unbind())
     }
 
@@ -1522,9 +1554,9 @@ fn pad_results_batch(
     results: Vec<Vec<(f32, u32)>>,
     n_queries: usize,
     k: usize,
-) -> (ndarray::Array2<f32>, ndarray::Array2<u32>) {
-    let mut scores = ndarray::Array2::<f32>::from_elem((n_queries, k), f32::NEG_INFINITY);
-    let mut doc_ids = ndarray::Array2::<u32>::from_elem((n_queries, k), u32::MAX);
+) -> (numpy::ndarray::Array2<f32>, numpy::ndarray::Array2<u32>) {
+    let mut scores = numpy::ndarray::Array2::<f32>::from_elem((n_queries, k), f32::NEG_INFINITY);
+    let mut doc_ids = numpy::ndarray::Array2::<u32>::from_elem((n_queries, k), u32::MAX);
     for (i, row) in results.into_iter().enumerate() {
         for (j, (s, d)) in row.into_iter().take(k).enumerate() {
             scores[(i, j)] = s;

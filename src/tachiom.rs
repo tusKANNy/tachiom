@@ -1250,6 +1250,24 @@ impl<const M: usize> Index for Tachiom<M> {
     }
 }
 
+impl<const M: usize> Tachiom<M> {
+    /// Writes the index to `writer` in the format of [`IndexSerializer::save_index`], to embed
+    /// it in a larger file. [`Tachiom::read_from`] reads it back.
+    pub fn write_to<W: std::io::Write>(&self, writer: W) -> Result<(), vectorium::IndexIoError> {
+        crate::serialization::write_index(self, writer)
+    }
+
+    /// Reads an index written by [`Tachiom::write_to`] from the next `len` bytes of `reader`,
+    /// and leaves `reader` right after these bytes. Every length stored in the index is checked
+    /// against `len`, so a corrupt input returns an error and never allocates without bound.
+    pub fn read_from<R: std::io::Read>(
+        reader: R,
+        len: u64,
+    ) -> Result<Self, vectorium::IndexIoError> {
+        crate::serialization::read_index_from::<M, R>(reader, len)
+    }
+}
+
 impl<const M: usize> IndexSerializer for Tachiom<M> {
     fn save_index(&self, filename: &str) -> Result<(), vectorium::IndexIoError> {
         crate::serialization::save_index(self, filename)
